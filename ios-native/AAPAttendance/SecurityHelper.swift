@@ -2,7 +2,6 @@ import CoreLocation
 import Darwin
 import Foundation
 import Network
-import SystemConfiguration
 
 enum SecurityHelper {
     private static var pathMonitor: NWPathMonitor?
@@ -15,9 +14,7 @@ enum SecurityHelper {
         let monitor = NWPathMonitor()
         pathMonitor = monitor
         monitor.pathUpdateHandler = { path in
-            // Full-tunnel VPNs send this app's traffic over a virtual interface.
-            // iCloud Private Relay does not take over this app's HTTPS path.
-            pathUsesOther = path.status == .satisfied && path.usesInterfaceType(.other)
+            pathUsesOther = pathUsesVpnTunnel(path)
         }
         monitor.start(queue: pathQueue)
     }
@@ -27,12 +24,11 @@ enum SecurityHelper {
     static func isVpnActive() -> Bool {
         if hasClassicVpnScopedProxy() { return true }
         if hasVpnNetworkInterface() { return true }
-        if primaryInterfaceIsVpnTunnel() { return true }
-        // Fallback only when the primary interface cannot be read.
-        if primaryInterfaceName() == nil {
-            return pathQueue.sync { pathUsesOther }
+        // Full-tunnel VPN takes over this app's path. Private Relay does not.
+        if let monitor = pathMonitor, pathUsesVpnTunnel(monitor.currentPath) {
+            return true
         }
-        return false
+        return pathQueue.sync { pathUsesOther }
     }
 
     /// Fake / simulated GPS (Android Location.isMock equivalent on iOS).
@@ -184,24 +180,10 @@ enum SecurityHelper {
         return false
     }
 
-    /// Full-tunnel VPN becomes the primary interface. Private Relay does not.
-    private static func primaryInterfaceIsVpnTunnel() -> Bool {
-        guard let name = primaryInterfaceName()?.lowercased() else { return false }
-        return isClassicVpnInterfaceName(name) || name.hasPrefix("utun")
-    }
-
-    private static func primaryInterfaceName() -> String? {
-        guard let store = SCDynamicStoreCreate(nil, "in.videh.filedtracker.vpn" as CFString, nil, nil) else {
-            return nil
-        }
-        for key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
-            if let dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
-               let name = dict["PrimaryInterface"] as? String,
-               !name.isEmpty {
-                return name
-            }
-        }
-        return nil
+    /// Full-tunnel VPNs send this app's traffic over a virtual interface.
+    /// iCloud Private Relay does not take over this app's HTTPS path.
+    private static func pathUsesVpnTunnel(_ path: NWPath) -> Bool {
+        path.status == .satisfied && path.usesInterfaceType(.other)
     }
 
     /// ppp / ipsec / tap / tun / wg. utun is excluded on purpose.
