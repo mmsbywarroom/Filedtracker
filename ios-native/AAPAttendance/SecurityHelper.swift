@@ -2,10 +2,11 @@ import CoreLocation
 import Darwin
 import Foundation
 import Network
+import SystemConfiguration
 
 enum SecurityHelper {
     private static var pathMonitor: NWPathMonitor?
-    private static var pathHintVpn = false
+    private static var pathUsesOther = false
     private static let pathQueue = DispatchQueue(label: "in.videh.filedtracker.vpnpath")
 
     /// Start once at app launch so VPN path state stays fresh.
@@ -14,18 +15,24 @@ enum SecurityHelper {
         let monitor = NWPathMonitor()
         pathMonitor = monitor
         monitor.pathUpdateHandler = { path in
-            // Hint only — confirmed by CFNetwork / interfaces below.
-            pathHintVpn = path.availableInterfaces.contains { $0.type == .other }
+            // Full-tunnel VPNs send this app's traffic over a virtual interface.
+            // iCloud Private Relay does not take over this app's HTTPS path.
+            pathUsesOther = path.status == .satisfied && path.usesInterfaceType(.other)
         }
         monitor.start(queue: pathQueue)
     }
 
     /// VPN tunnel currently up (same intent as Android isVpnActive).
+    /// System utun interfaces from Private Relay / Handoff / AirDrop are ignored.
     static func isVpnActive() -> Bool {
-        if hasVpnScopedProxy() { return true }
+        if hasClassicVpnScopedProxy() { return true }
         if hasVpnNetworkInterface() { return true }
-        // Soft hint from NWPath + scoped re-check
-        return pathHintVpn && hasVpnScopedProxy()
+        if primaryInterfaceIsVpnTunnel() { return true }
+        // Fallback only when the primary interface cannot be read.
+        if primaryInterfaceName() == nil {
+            return pathQueue.sync { pathUsesOther }
+        }
+        return false
     }
 
     /// Fake / simulated GPS (Android Location.isMock equivalent on iOS).
@@ -147,24 +154,16 @@ enum SecurityHelper {
         )
     }
 
-    /// CFNetwork __SCOPED__ keys — standard public VPN signal on iOS.
-    private static func hasVpnScopedProxy() -> Bool {
+    /// Settings / legacy VPN keys only. utun is ignored here because iOS uses it
+    /// for Private Relay, Handoff, AirDrop, and other system tunnels.
+    private static func hasClassicVpnScopedProxy() -> Bool {
         guard let cfDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
               let scoped = cfDict["__SCOPED__"] as? [String: Any]
         else { return false }
-        return scoped.keys.contains { key in
-            let n = key.lowercased()
-            return n.contains("tap")
-                || n.contains("tun")
-                || n.contains("ppp")
-                || n.contains("ipsec")
-                || n.hasPrefix("utun")
-                || n.contains("wg")
-                || n.contains("ikev2")
-        }
+        return scoped.keys.contains { isClassicVpnInterfaceName($0) }
     }
 
-    /// Active tunnel-style interfaces (ppp / ipsec / wireguard).
+    /// Active tunnel-style interfaces (ppp / ipsec / wireguard / tap / tun).
     private static func hasVpnNetworkInterface() -> Bool {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
@@ -173,15 +172,47 @@ enum SecurityHelper {
         while let p = ptr {
             defer { ptr = p.pointee.ifa_next }
             guard let nameC = p.pointee.ifa_name else { continue }
-            let name = String(cString: nameC).lowercased()
+            let name = String(cString: nameC)
             let flags = Int32(p.pointee.ifa_flags)
             let up = (flags & IFF_UP) != 0
             let running = (flags & IFF_RUNNING) != 0
             guard up && running else { continue }
-            if name.hasPrefix("ppp") || name.hasPrefix("ipsec") || name.hasPrefix("wg") || name.hasPrefix("tap") {
+            if isClassicVpnInterfaceName(name) {
                 return true
             }
         }
         return false
+    }
+
+    /// Full-tunnel VPN becomes the primary interface. Private Relay does not.
+    private static func primaryInterfaceIsVpnTunnel() -> Bool {
+        guard let name = primaryInterfaceName()?.lowercased() else { return false }
+        return isClassicVpnInterfaceName(name) || name.hasPrefix("utun")
+    }
+
+    private static func primaryInterfaceName() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "in.videh.filedtracker.vpn" as CFString, nil, nil) else {
+            return nil
+        }
+        for key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
+            if let dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+               let name = dict["PrimaryInterface"] as? String,
+               !name.isEmpty {
+                return name
+            }
+        }
+        return nil
+    }
+
+    /// ppp / ipsec / tap / tun / wg. utun is excluded on purpose.
+    private static func isClassicVpnInterfaceName(_ raw: String) -> Bool {
+        let n = raw.lowercased()
+        if n.hasPrefix("utun") { return false }
+        return n.hasPrefix("ppp")
+            || n.hasPrefix("ipsec")
+            || n.hasPrefix("tap")
+            || n.hasPrefix("tun")
+            || n.hasPrefix("wg")
+            || n.contains("ikev2")
     }
 }
